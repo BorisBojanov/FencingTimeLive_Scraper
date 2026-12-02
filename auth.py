@@ -18,10 +18,13 @@ from playwright.async_api import Playwright, Browser, Page
 AUTH_STATE_PATH = Path("auth_state.json")
 
 
-async def new_authenticated_page(p: Playwright, headless: bool = True, **context_kwargs) -> tuple[Browser, Page]:
+async def new_authenticated_page(p: Playwright, headless: bool = False, **context_kwargs) -> tuple[Browser, Page]:
     """
     Launch a browser context pre-loaded with the saved session from auth_state.json.
     Run `python login.py` first if auth_state.json does not exist.
+
+    Use visible Chromium by default: Fencing Time Live can return HTTP 403 to
+    headless Chromium even with a valid saved session.
 
     Pass extra keyword arguments to override context options, e.g.:
         new_authenticated_page(p, viewport={"width": 3000, "height": 1080})

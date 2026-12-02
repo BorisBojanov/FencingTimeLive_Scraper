@@ -309,7 +309,6 @@ async def main(tournament_url):
         # discard the logged-in session and get redirected to the login page.
         browser, page = await new_authenticated_page(
             p,
-            headless=True,
             viewport={'width': 3000, 'height': 1080} # Set very wide viewport to avoid having the tableau data cut off
         )
 

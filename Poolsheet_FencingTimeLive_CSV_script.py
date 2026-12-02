@@ -13,10 +13,12 @@ import asyncio
 import csv
 import re
 import argparse
-from playwright.async_api import async_playwright
+from urllib.parse import urlsplit
+from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from auth import new_authenticated_page
 
 BASE_URL = "https://www.fencingtimelive.com"
+SCHEDULE_TIMEOUT_MS = 15000
 
 """Clean the tournament name to create a valid filename
 
@@ -52,15 +54,38 @@ Returns:
 tournament_name -- Name of the tournament as a string
 """
 async def fetch_tournament_name(page, tournament_url):
-    """Fetch the tournament name from the tournament page."""
-    await page.goto(tournament_url)
-    await page.wait_for_load_state("networkidle")
+    """Load the schedule, rejecting error and login pages before scraping."""
+    response = await page.goto(tournament_url, wait_until="domcontentloaded")
+    location = urlsplit(page.url)
+    safe_url = location._replace(query="", fragment="").geturl()
+    if location.path.lower().startswith("/account/login") or (
+        response is not None and response.status == 401
+    ):
+        raise RuntimeError(
+            "Fencing Time Live requires a valid login session. "
+            "Run `python3.14 login.py`, then retry the scraper."
+        )
+    if response is not None and response.status >= 400:
+        raise RuntimeError(
+            f"Cannot load tournament schedule: HTTP {response.status} at {safe_url}. "
+            "The server returned an error page, not tournament data. "
+            "Check that the URL opens in a normal browser; if sign-in is required, "
+            "refresh the saved session with `python3.14 login.py`."
+        )
     try:
-        tournament_name = await page.inner_text('[class="desktop tournName"]')
-        return tournament_name.strip()
-    except Exception as e:
-        print(f"Error fetching tournament name: {e}")
-        return "Unknown_Tournament"
+        # Match class tokens, regardless of their order or additional classes.
+        header = page.locator(".tournName").first
+        await header.wait_for(state="attached", timeout=SCHEDULE_TIMEOUT_MS)
+        tournament_name = (await header.text_content() or "").strip()
+    except PlaywrightTimeoutError as e:
+        raise RuntimeError(
+            f"Tournament header not found at {safe_url} "
+            f"(page title: {await page.title()!r}). "
+            "The page may be an access challenge or its schedule markup has changed."
+        ) from e
+    if not tournament_name:
+        raise RuntimeError(f"Tournament header is empty at {safe_url}.")
+    return tournament_name
 
 """Extract event links from the tournament schedule page.
 
@@ -71,13 +96,20 @@ event_links -- List of event URL paths
 """
 async def fetch_event_links(page):
     """Extract event links from the tournament schedule page."""
-    await page.wait_for_selector("tr")
-    rows = await page.query_selector_all("tr")
+    rows = page.locator("tr.clickable-row[data-href]")
+    try:
+        # Date tabs (including #today) can hide otherwise valid event rows.
+        await rows.first.wait_for(state="attached", timeout=SCHEDULE_TIMEOUT_MS)
+    except PlaywrightTimeoutError as e:
+        raise RuntimeError(
+            "No event rows found on the tournament schedule "
+            f"(page title: {await page.title()!r}). "
+            "The schedule may be empty, access may be blocked, or the markup has changed."
+        ) from e
     event_links = []
-    for row in rows:
-        if (row_class := await row.get_attribute("class")) == "clickable-row":
-            if (path := await row.get_attribute("data-href")):
-                event_links.append(path)
+    for row in await rows.all():
+        if (path := await row.get_attribute("data-href")):
+            event_links.append(path)
     return event_links
 
 """Extract the pools page link from the event's navigation bar.
@@ -252,120 +284,60 @@ def save_to_two_csvs(bout_orders, pool_sheets, tournament_name):
         print(f"Pool sheets saved to {sheet_filename}")
 
 async def run(tournament_url):
-    """Main function to orchestrate the scraping process."""
+    """Run without a saved login session (legacy entry point)."""
     async with async_playwright() as p:
         browser = await p.chromium.launch()
-        page = await browser.new_page()
-
-        # Fetch the tournament name
-        tournament_name = await fetch_tournament_name(page, tournament_url)
-
-        # Navigate to the tournament page
-        await page.goto(tournament_url)
-        await page.wait_for_load_state("networkidle")
-
-        # Extract event links
-        event_links = await fetch_event_links(page)
-
-        all_pool_results = []
-
-        # Iterate through each event
-        for event_path in event_links:
-            event_id = event_path.split("/")[-1]
-            event_url = f"{BASE_URL}{event_path}"
-
-            await page.goto(event_url)
-            await page.wait_for_load_state("networkidle")
-
-            # Extract pools page link
-            pools_page_link = await fetch_pools_page_link(page)
-            if not pools_page_link:
-                print(f"Skipping event {event_id} due to missing pools page.")
-                continue
-
-            rid = pools_page_link.split("/")[-1]
-            pools_page_url = f"{BASE_URL}{pools_page_link}"
-
-            await page.goto(pools_page_url)
-            await page.wait_for_load_state("networkidle")
-
-            # Extract pool IDs
-            pool_ids = await fetch_pool_ids(page)
-            if not pool_ids:
-                print(f"No pools found for event {event_id}")
-                continue
-
-            # Scrape results for each pool
-            for pool_id in pool_ids:
-                pool_results = await scrape_pool_results(page, event_id, rid, pool_id, tournament_name)
-                all_pool_results.extend(pool_results)
-
-        # Separate data into pool sheets and bout orders
-        pool_sheets = [row for row in all_pool_results if "Bouts list" in row]
-        bout_orders = [row for row in all_pool_results if "Fencer Right" in row and "Fencer Left" in row]
-
-        # Save to two separate CSV files
-        save_to_two_csvs(bout_orders, pool_sheets, tournament_name)
-
-        await browser.close()
+        try:
+            page = await browser.new_page()
+            await scrape_tournament(page, tournament_url)
+        finally:
+            await browser.close()
 
 async def main(tournament_url):
     """Main function to orchestrate the scraping process."""
     async with async_playwright() as p:
-        browser, page = await new_authenticated_page(p, headless=True)
+        browser, page = await new_authenticated_page(p)
+        try:
+            await scrape_tournament(page, tournament_url)
+        finally:
+            await browser.close()
 
+async def scrape_tournament(page, tournament_url):
+    """Load the schedule once, then scrape each event's pools."""
+    tournament_name = await fetch_tournament_name(page, tournament_url)
+    event_links = await fetch_event_links(page)
+    all_pool_results = []
 
-        # Fetch the tournament name
-        tournament_name = await fetch_tournament_name(page, tournament_url)
+    for event_path in event_links:
+        event_id = event_path.split("/")[-1]
+        event_url = f"{BASE_URL}{event_path}"
 
-        # Navigate to the tournament page
-        await page.goto(tournament_url)
+        await page.goto(event_url)
         await page.wait_for_load_state("networkidle")
 
-        # Extract event links
-        event_links = await fetch_event_links(page)
+        pools_page_link = await fetch_pools_page_link(page)
+        if not pools_page_link:
+            print(f"Skipping event {event_id} due to missing pools page.")
+            continue
 
-        all_pool_results = []
+        rid = pools_page_link.split("/")[-1]
+        pools_page_url = f"{BASE_URL}{pools_page_link}"
 
-        # Iterate through each event
-        for event_path in event_links:
-            event_id = event_path.split("/")[-1]
-            event_url = f"{BASE_URL}{event_path}"
+        await page.goto(pools_page_url)
+        await page.wait_for_load_state("networkidle")
 
-            await page.goto(event_url)
-            await page.wait_for_load_state("networkidle")
+        pool_ids = await fetch_pool_ids(page)
+        if not pool_ids:
+            print(f"No pools found for event {event_id}")
+            continue
 
-            # Extract pools page link
-            pools_page_link = await fetch_pools_page_link(page)
-            if not pools_page_link:
-                print(f"Skipping event {event_id} due to missing pools page.")
-                continue
+        for pool_id in pool_ids:
+            pool_results = await scrape_pool_results(page, event_id, rid, pool_id, tournament_name)
+            all_pool_results.extend(pool_results)
 
-            rid = pools_page_link.split("/")[-1]
-            pools_page_url = f"{BASE_URL}{pools_page_link}"
-
-            await page.goto(pools_page_url)
-            await page.wait_for_load_state("networkidle")
-
-            # Extract pool IDs
-            pool_ids = await fetch_pool_ids(page)
-            if not pool_ids:
-                print(f"No pools found for event {event_id}")
-                continue
-
-            # Scrape results for each pool
-            for pool_id in pool_ids:
-                pool_results = await scrape_pool_results(page, event_id, rid, pool_id, tournament_name)
-                all_pool_results.extend(pool_results)
-
-        # Separate data into pool sheets and bout orders
-        pool_sheets = [row for row in all_pool_results if "Bouts list" in row]
-        bout_orders = [row for row in all_pool_results if "Fencer Right" in row and "Fencer Left" in row]
-
-        # Save to two separate CSV files
-        save_to_two_csvs(bout_orders, pool_sheets, tournament_name)
-
-        await browser.close()
+    pool_sheets = [row for row in all_pool_results if "Bouts list" in row]
+    bout_orders = [row for row in all_pool_results if "Fencer Right" in row and "Fencer Left" in row]
+    save_to_two_csvs(bout_orders, pool_sheets, tournament_name)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Scrape pool results from Fencing Time Live.")
